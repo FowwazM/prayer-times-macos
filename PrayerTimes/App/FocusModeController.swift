@@ -15,6 +15,7 @@ final class FocusModeController {
 
     private var windows: [NSWindow] = []
     private var keyMonitor: Any?
+    private var globalKeyMonitor: Any?
     private var releaseTask: Task<Void, Never>?
     private var priorPolicy: NSApplication.ActivationPolicy = .accessory
     private var priorPresentation: NSApplication.PresentationOptions = []
@@ -57,6 +58,7 @@ final class FocusModeController {
         isActive = false
         releaseTask?.cancel(); releaseTask = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
+        if let globalKeyMonitor { NSEvent.removeMonitor(globalKeyMonitor); self.globalKeyMonitor = nil }
 
         let closing = windows
         windows = []
@@ -84,14 +86,17 @@ final class FocusModeController {
         priorPresentation = NSApp.presentationOptions
 
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
         // Hide the Dock and menu bar and steer the user away from app-switching.
         NSApp.presentationOptions = [.hideDock, .hideMenuBar, .disableProcessSwitching,
                                      .disableAppleMenu, .disableHideApplication]
 
         let endsAt = Date().addingTimeInterval(duration)
         let scripture = FocusScripture.random()
+        // Build windows first so there are real on-screen windows to receive focus,
+        // then activate — this ensures the key-window routing is established before
+        // the local key monitor begins listening.
         buildWindows(prayer: prayer, scripture: scripture, endsAt: endsAt, emergencyExit: emergencyExit, intensity: intensity)
+        NSApp.activate(ignoringOtherApps: true)
         installKeyMonitor(emergencyExit: emergencyExit)
 
         NotificationCenter.default.addObserver(
@@ -117,6 +122,9 @@ final class FocusModeController {
             let window = OverlayWindow(
                 contentRect: screen.frame, styleMask: [.borderless],
                 backing: .buffered, defer: false)
+            if emergencyExit {
+                window.onEmergencyExit = { [weak self] in self?.end() }
+            }
             window.isReleasedWhenClosed = false
             window.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
             window.isOpaque = false
@@ -139,11 +147,18 @@ final class FocusModeController {
             window.contentView = blur
 
             window.setFrame(screen.frame, display: true)
-            window.orderFrontRegardless()
+            // The primary display window claims key status via makeKeyAndOrderFront
+            // (processed through the normal activation path) so keyboard events are
+            // reliably routed here. Secondary windows are ordered front without
+            // stealing key — only one window should be key at a time.
+            if windows.isEmpty {
+                window.makeKeyAndOrderFront(nil)
+            } else {
+                window.orderFrontRegardless()
+            }
             window.animator().alphaValue = 1
             windows.append(window)
         }
-        windows.first?.makeKey()
     }
 
     @objc private func screensChanged() {
@@ -159,14 +174,33 @@ final class FocusModeController {
     /// Swallow keystrokes while the block is up; Cmd+Esc releases it when the
     /// emergency exit is enabled. (Global system shortcuts like Cmd+Opt+Esc are
     /// handled by the WindowServer and intentionally remain available.)
+    ///
+    /// Two monitors are installed:
+    /// - A *local* monitor catches key events already routed to this app's windows.
+    /// - A *global* monitor catches key events routed to any *other* app — a
+    ///   fallback for the rare race where the WindowServer hasn't yet made the
+    ///   overlay window key by the time the user presses the emergency shortcut.
     private func installKeyMonitor(emergencyExit: Bool) {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
-            if emergencyExit, event.type == .keyDown,
-               event.keyCode == 53, event.modifierFlags.contains(.command) {   // ⌘ + Esc
-                self?.end()
+        // Local key swallowing is handled in `OverlayWindow.sendEvent(_:)` so the
+        // same path both blocks input and handles emergency exit.
+        keyMonitor = nil
+
+        guard emergencyExit else { return }
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if Self.isEmergencyExitShortcut(event) {
+                Task { @MainActor [weak self] in self?.end() }
             }
-            return nil   // swallow everything else
         }
+    }
+
+    fileprivate static func isEmergencyExitShortcut(_ event: NSEvent, commandDownFallback: Bool = false) -> Bool {
+        guard event.type == .keyDown else { return false }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.contains(.command) || commandDownFallback else { return false }
+
+        if event.keyCode == 53 { return true } // Esc
+        if event.charactersIgnoringModifiers?.lowercased() == "x" { return true } // X
+        return false
     }
 
     // MARK: Safeguards
@@ -203,6 +237,43 @@ final class FocusModeController {
 /// Borderless windows can't become key by default; the overlay needs key status to
 /// receive the emergency-exit keystroke and to keep focus on itself.
 private final class OverlayWindow: NSWindow {
+    var onEmergencyExit: (() -> Void)?
+    private var commandIsDown = false
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .flagsChanged {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            commandIsDown = flags.contains(.command)
+            return
+        }
+        if event.type == .keyDown {
+            if FocusModeController.isEmergencyExitShortcut(event, commandDownFallback: commandIsDown) {
+                onEmergencyExit?()
+            }
+            return
+        }
+        if event.type == .keyUp {
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if FocusModeController.isEmergencyExitShortcut(event, commandDownFallback: commandIsDown) {
+            onEmergencyExit?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if FocusModeController.isEmergencyExitShortcut(event, commandDownFallback: commandIsDown) {
+            onEmergencyExit?()
+            return
+        }
+        super.keyDown(with: event)
+    }
 }
